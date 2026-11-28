@@ -2597,25 +2597,28 @@
                 const signInResult = await auth.signInWithEmailAndPassword(email, enteredPassword);
                 firebaseUser = signInResult.user;
                 firebaseAuthReady = true;
-                const snapshot = await database.ref('appData/accounts').once('value');
-                const accounts = snapshot.val();
+                // سرعة: نقفل شاشة الدخول فورًا ونعرض هيكل التطبيق، والبيانات تكمل في نفس اللحظة
+                showAppShellLoading();
+                // قراءة واحدة للبيانات (فيها الحسابات) بدل قراءتين متتاليتين
+                const snapshot = await database.ref('appData').once('value');
+                const serverData = snapshot.val();
+                const accounts = (serverData && Array.isArray(serverData.accounts)) ? serverData.accounts : [];
                 const localPart = email.split('@')[0].toLowerCase();
-                let fbUser = null;
-                if (accounts && Array.isArray(accounts)) {
-                    fbUser = accounts.find(a => (a.username || '').trim().toLowerCase() === localPart);
-                }
+                let fbUser = accounts.find(a => (a.username || '').trim().toLowerCase() === localPart) || null;
                 if (!fbUser) {
                     await auth.signOut();
+                    reopenLoginModal();
                     showLoginError('هذا المستخدم غير مسجل في حسابات التطبيق. راجع الأدمن.');
                     resetBtn();
                     return;
                 }
                 delete fbUser.password;
                 fbUser.email = email;
-                executeLogin(fbUser);
+                executeLogin(fbUser, serverData);
                 resetBtn();
             } catch (error) {
                 console.error('Login error:', error);
+                reopenLoginModal();
                 if (error && error.code === 'PERMISSION_DENIED') {
                     try { await auth.signOut(); } catch (e) {}
                     showLoginError('تم التحقق من كلمة السر، لكن مفيش صلاحية للبيانات. تأكد إن UID بتاعك مضاف في allowedUsers.');
@@ -2630,7 +2633,7 @@
             }
         }
 
-        function executeLogin(user) {
+        function executeLogin(user, prefetchedData) {
             isAuthenticated = true;
             currentUser = user;
             
@@ -2649,13 +2652,30 @@
             const passwordModal = bootstrap.Modal.getInstance(document.getElementById('passwordModal'));
             if (passwordModal) passwordModal.hide();
             
-            loadData();
+            loadData(prefetchedData);
             setInterval(updateDateTime, 1000);
             updateDateTime();
             updateCompanyNameDisplay();
             updateSidebarPermissions();
             setOnlineStatus(currentUser.username);
             listenToOnlineUsers();
+        }
+
+        function showAppShellLoading() {
+            try {
+                const m = bootstrap.Modal.getInstance(document.getElementById('passwordModal'));
+                if (m) m.hide();
+            } catch (e) {}
+            const pc = document.getElementById('pageContent');
+            if (pc) pc.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;min-height:45vh;gap:10px;color:#00d4ff;font-weight:700;font-size:1.05rem;"><span class="spinner-border" role="status" aria-hidden="true"></span> جاري تحميل البيانات...</div>';
+        }
+
+        function reopenLoginModal() {
+            try {
+                const el = document.getElementById('passwordModal');
+                const m = bootstrap.Modal.getInstance(el) || new bootstrap.Modal(el);
+                m.show();
+            } catch (e) {}
         }
 
         function showLoginError(customMessage) {
@@ -3040,17 +3060,8 @@
             document.documentElement.style.setProperty('--accent', colors.accent);
         }
 
-        function loadData() {
-            if (!isAuthenticated) return;
-            if (firebaseSyncEnabled) {
-                if (!firebaseAuthReady || !firebaseUser) {
-                    console.warn('Firebase Auth not ready. Loading from localStorage.');
-                    loadFromLocalStorage();
-                    return;
-                }
-                database.ref('appData').once('value').then((snapshot) => {
-                    const firebaseData = snapshot.val();
-                    if (firebaseData) {
+        function applyServerData(firebaseData) {
+            if (firebaseData) {
                         lastServerData = JSON.parse(JSON.stringify(firebaseData));
                         const mergedData = ensureDataStructure(JSON.parse(JSON.stringify(firebaseData)));
                         if (Array.isArray(mergedData.accounts)) mergedData.accounts.forEach(a => { if (a && typeof a === 'object') delete a.password; });
@@ -3073,14 +3084,25 @@
                         currentLang = appData.settings.language || 'ar';
                         applyLanguageDirection();
                         applyThemeColors();
-                        renderCurrentPage();
-                    } else { loadFromLocalStorage(); }
-                }).catch((error) => {
-                    console.error('Firebase error:', error);
-                    loadFromLocalStorage();
-                    firebaseSyncEnabled = false;
-                });
+                renderCurrentPage();
             } else { loadFromLocalStorage(); }
+        }
+
+        function loadData(prefetchedData) {
+            if (!isAuthenticated) return;
+            if (!firebaseSyncEnabled) { loadFromLocalStorage(); return; }
+            if (!firebaseAuthReady || !firebaseUser) {
+                console.warn('Firebase Auth not ready. Loading from localStorage.');
+                loadFromLocalStorage();
+                return;
+            }
+            // لو البيانات جت مع الدخول، نعرضها فورًا من غير قراءة تانية
+            if (prefetchedData !== undefined) { applyServerData(prefetchedData); return; }
+            database.ref('appData').once('value').then((snapshot) => applyServerData(snapshot.val())).catch((error) => {
+                console.error('Firebase error:', error);
+                loadFromLocalStorage();
+                firebaseSyncEnabled = false;
+            });
         }
 
         function loadFromLocalStorage() {
@@ -6431,39 +6453,15 @@ function sharePDF() {
             <div class="alert alert-${authColor}"><i class="fas fa-shield-alt"></i> ${lang==='ar'?'حالة المصادقة:':'Auth Status:'} ${authStatus}</div>
             <div class="row mb-4"><div class="col-md-6"><button class="btn btn-primary w-100" onclick="backupData()"><i class="fas fa-download"></i> ${lang==='ar'?'تحميل نسخة احتياطية (JSON)':'Download Backup (JSON)'}</button></div><div class="col-md-6"><button class="btn btn-success w-100" onclick="exportAllDataToExcel()"><i class="fas fa-file-excel"></i> ${lang==='ar'?'تصدير Excel شامل':'Export Full Excel'}</button></div></div><hr>
             <h6>${lang==='ar'?'استعادة نسخة احتياطية':'Restore Backup'}</h6><input type="file" id="restoreFile" class="form-control mb-2" accept=".json"><button class="btn btn-warning" onclick="restoreData()"><i class="fas fa-upload"></i> ${lang==='ar'?'استعادة البيانات':'Restore Data'}</button>
-            <hr><h6><i class="fas fa-shield-alt text-warning"></i> ${lang==='ar'?'حماية Firebase':'Firebase Protection'}</h6>
-            <div class="alert alert-dark text-start" style="font-size:0.82rem; direction:ltr; white-space:pre-wrap; max-height:300px; overflow-y:auto;">
-<b>Firebase Realtime Database Rules</b> - انسخ القواعد من ملف database.rules.json والصقها في: Firebase Console > Realtime Database > Rules
-
-{
-  "rules": {
-    ".read": false,
-    ".write": false,
-    "appData": {
-      ".read": "auth != null && root.child('allowedUsers').child(auth.uid).exists()",
-      ".write": "auth != null && root.child('allowedUsers').child(auth.uid).exists()"
-    },
-    "appDataBackups": {
-      ".read": "auth != null && root.child('allowedUsers').child(auth.uid).exists()",
-      ".write": "auth != null && root.child('allowedUsers').child(auth.uid).exists()"
-    },
-    "onlineUsers": {
-      ".read": "auth != null && root.child('allowedUsers').child(auth.uid).exists()",
-      ".write": "auth != null && root.child('allowedUsers').child(auth.uid).exists()"
-    }
-  }
-}
-
-<b>Steps:</b>
-1. Firebase Console > Realtime Database > Rules > الصق القواعد > Publish
-2. Authentication > Sign-in method > Email/Password > Enable
-3. Authentication > Users > أنشئ مستخدم لكل حساب بإيميل: username@sernova.local
-4. Realtime Database > Data > أنشئ عقدة allowedUsers وضع تحتها UID كل مستخدم
-
-<b>Important:</b>
-- مفيش أي كلمة سر داخل الكود أو قاعدة البيانات. الدخول عبر Firebase Authentication فقط
-- أي حد مش موجود في allowedUsers مش هيقدر يقرأ أو يكتب أي بيانات
-- القواعد دي هي الحماية الحقيقية، وليس شاشة الدخول</div>
+            <hr><h6><i class="fas fa-shield-alt" style="color:#00e676;"></i> ${lang==='ar'?'التطبيق محمي بحماية كاملة':'The app is fully protected'}</h6>
+            <div class="alert" style="background:rgba(0,230,118,0.07);border:1px solid rgba(0,230,118,0.35);border-radius:10px;font-size:0.9rem;color:#cdebd8;">
+                <div class="mb-2"><i class="fas fa-check-circle" style="color:#00e676;"></i> ${lang==='ar'?'الدخول بحساب وكلمة مرور عبر Firebase Authentication — مفيش أي كلمة سر مخزنة في الموقع ولا في قاعدة البيانات.':'Sign-in uses Firebase Authentication — no passwords are stored in the site or the database.'}</div>
+                <div class="mb-2"><i class="fas fa-check-circle" style="color:#00e676;"></i> ${lang==='ar'?'كل قراءة وكتابة محمية بقواعد على السيرفر: أي حساب مش مصرح له مش بيوصل للبيانات حتى من خارج الموقع.':'Every read and write is enforced by server-side rules: unauthorized accounts cannot reach the data, even outside the app.'}</div>
+                <div class="mb-2"><i class="fas fa-check-circle" style="color:#00e676;"></i> ${lang==='ar'?'كل مستخدم بيكتب بس الأقسام اللي عنده صلاحيتها، والحسابات والنسخ الاحتياطية للأدمن فقط.':'Each user can only write the sections they are permitted, and accounts and backups are admin-only.'}</div>
+                <div class="mb-2"><i class="fas fa-check-circle" style="color:#00e676;"></i> ${lang==='ar'?'نسخة احتياطية تلقائية قبل أي تعديل (آخر 10 نسخ محفوظة).':'Automatic backup before changes (last 10 kept).'}</div>
+                <div class="mb-2"><i class="fas fa-check-circle" style="color:#00e676;"></i> ${lang==='ar'?'أي نص جاي من البيانات بيتعرض بشكل آمن ضد أكواد الاختراق (XSS).':'All displayed data is safely escaped against XSS.'}</div>
+                <div><i class="fas fa-check-circle" style="color:#00e676;"></i> ${lang==='ar'?'الحذف بيتأكد بكلمة سر صاحب الحساب نفسه.':'Deletions are confirmed with the account owner password.'}</div>
+            </div>
             </div>`; document.getElementById('pageContent').innerHTML = html; document.getElementById('pageTitle').innerHTML = '💾 ' + t('backup'); }
 
         function backupData() { const lang = currentLang; const dataStr = JSON.stringify(appData, null, 2); const blob = new Blob([dataStr], { type: 'application/json' }); const a = document.createElement('a');
@@ -7111,7 +7109,6 @@ function sharePDF() {
                     <label class="fw-bold">${lang==='ar'?'كلمة المرور (للمستخدم الجديد)':'Password (new user)'}</label>
                     <input type="password" id="accPassword" class="form-control mb-2" autocomplete="new-password" placeholder="${lang==='ar'?'8 حروف على الأقل':'At least 8 characters'}">
                     <input type="password" id="accPassword2" class="form-control" autocomplete="new-password" placeholder="${lang==='ar'?'تأكيد كلمة المرور':'Confirm password'}">
-                    <div style="background:rgba(0,230,118,0.08);border:1px solid rgba(0,230,118,0.3);border-radius:8px;padding:10px;font-size:0.85rem;color:#9be7b8;margin-top:8px;"><i class="fas fa-user-plus"></i> ${lang==='ar'?'هيتعمل حساب دخول فورًا في Firebase Authentication، ويتضاف في allowedUsers، والمستخدم يدخل على طول.':'A Firebase Auth account is created immediately and the user can sign in right away.'}</div>
                 </div>` : `
                 <div class="mb-3">
                     <div style="background:rgba(0,212,255,0.08);border:1px solid rgba(0,212,255,0.3);border-radius:8px;padding:10px;font-size:0.85rem;color:#a0d8ef;"><i class="fas fa-info-circle"></i> ${lang==='ar'?'كلمة المرور مش متخزنة هنا. المستخدم يغيّرها بنفسه من زر "تغيير كلمة المرور"، أو الأدمن يعمل Reset من Firebase Console > Authentication.':'Password is not stored here. The user can change it from the site, or an admin can reset it in Firebase Console > Authentication.'}</div>
