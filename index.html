@@ -3136,6 +3136,17 @@
             }
         }
 
+        // أمان: نفس خريطة الصلاحيات اللي في قواعد قاعدة البيانات (لازم الاتنين يتطابقوا)
+        const SECTION_PERMISSION = { customers: 'customers', products: 'products', salesInvoices: 'sales', purchaseInvoices: 'purchases', expenses: 'purchases', payments: 'payments_screen', factoryBalances: 'factory_balances', employees: 'employees', returns: 'returns', settings: 'settings', accounts: 'accounts', activityLog: null };
+        function canWriteSection(key, isAdminUser) {
+            if (isAdminUser) return true;
+            if (!Object.prototype.hasOwnProperty.call(SECTION_PERMISSION, key)) return false;
+            const need = SECTION_PERMISSION[key];
+            if (need === null) return true;              // سجل العمليات: مسموح لكل مستخدم مسموح له
+            if (need === 'accounts') return false;        // الحسابات: أدمن فقط
+            return !!(currentUser && Array.isArray(currentUser.permissions) && currentUser.permissions.indexOf(need) !== -1);
+        }
+
         function saveData() {
             if (!appData.settings) appData.settings = {};
             appData.settings.currency = '';
@@ -3178,7 +3189,7 @@
                 // نسخة احتياطية دوّارة (آخر 10 نسخ) قبل الكتابة فوق البيانات، مرة كل 10 دقائق على الأكثر
                 try {
                     const nowTs = Date.now();
-                    if (lastServerData && nowTs - lastBackupTs > 10 * 60 * 1000) {
+                    if (currentUser && currentUser.role === 'admin' && lastServerData && nowTs - lastBackupTs > 10 * 60 * 1000) {
                         lastBackupTs = nowTs;
                         database.ref('appDataBackups/' + nowTs).set(lastServerData).then(() => {
                             database.ref('appDataBackups').once('value').then(s => {
@@ -3189,23 +3200,24 @@
                         }).catch(() => {});
                     }
                 } catch (e) { console.warn('Backup failed', e); }
-                // أمان: نكتب الأقسام اللي اتغيرت بس (مش الشجرة كلها) عشان جهازين ميضيعوش بيانات بعض
+                // أمان: نكتب الأقسام اللي اتغيرت بس + اللي مسموح للمستخدم ده يكتبها (القواعد بتراجع تاني على السيرفر)
                 let writePromise = null;
                 try {
-                    if (lastServerData && typeof lastServerData === 'object') {
-                        const updates = {};
-                        let changed = 0;
-                        Object.keys(dataToSave).forEach(function (k) {
-                            if (JSON.stringify(dataToSave[k]) !== JSON.stringify(lastServerData[k])) { updates[k] = dataToSave[k]; changed++; }
+                    const isAdminUser = !!(currentUser && currentUser.role === 'admin');
+                    const base = (lastServerData && typeof lastServerData === 'object') ? lastServerData : null;
+                    const updates = {};
+                    let changed = 0;
+                    Object.keys(dataToSave).forEach(function (k) {
+                        if (!canWriteSection(k, isAdminUser)) return;
+                        if (!base || JSON.stringify(dataToSave[k]) !== JSON.stringify(base[k])) { updates[k] = dataToSave[k]; changed++; }
+                    });
+                    if (base) {
+                        Object.keys(base).forEach(function (k) {
+                            if (!Object.prototype.hasOwnProperty.call(dataToSave, k) && canWriteSection(k, isAdminUser)) { updates[k] = null; changed++; }
                         });
-                        Object.keys(lastServerData).forEach(function (k) {
-                            if (!Object.prototype.hasOwnProperty.call(dataToSave, k)) { updates[k] = null; changed++; }
-                        });
-                        if (changed === 0) { isSyncing = false; }
-                        else writePromise = database.ref('appData').update(updates);
-                    } else {
-                        writePromise = database.ref('appData').set(dataToSave);
                     }
+                    if (changed === 0) { isSyncing = false; }
+                    else writePromise = database.ref('appData').update(updates);
                 } catch (e) { console.warn('Sync prep failed', e); isSyncing = false; }
                 if (writePromise) writePromise.then(() => { lastServerData = JSON.parse(JSON.stringify(dataToSave)); isSyncing = false; }).catch((error) => {
                     console.error('Firebase write error:', error);
@@ -6564,7 +6576,7 @@ salesData.push([inv.invoiceNumber, c?.name || '---', inv.salesManager || '---', 
             XLSX.writeFile(wb, fileName);
         }
 
-        function restoreData() { const file = document.getElementById('restoreFile').files[0]; const lang = currentLang; if (!file) return alert(lang === 'ar' ? 'اختر ملف' : 'Choose a file'); const reader = new FileReader();
+        function restoreData() { const file = document.getElementById('restoreFile').files[0]; const lang = currentLang; if (!currentUser || currentUser.role !== 'admin') return alert(lang === 'ar' ? 'استعادة البيانات متاحة للأدمن فقط' : 'Restore is admin-only'); if (!file) return alert(lang === 'ar' ? 'اختر ملف' : 'Choose a file'); const reader = new FileReader();
             reader.onload = function(e) { try { const data = JSON.parse(e.target.result); if (confirm(lang === 'ar' ? 'سيتم استبدال البيانات الحالية. هل أنت متأكد؟' : 'Current data will be replaced. Are you sure?')) { appData = ensureDataStructure(data);
                         saveData();
                         alert(lang === 'ar' ? 'تم استعادة البيانات بنجاح' : 'Data restored successfully');
@@ -7041,6 +7053,15 @@ function sharePDF() {
             }
         }
 
+        function toggleAllPermissions() {
+            const cbs = document.querySelectorAll('.acc-permission');
+            const anyUnchecked = Array.from(cbs).some(cb => !cb.checked);
+            cbs.forEach(cb => { cb.checked = anyUnchecked; });
+            const rc = document.getElementById('reportTabsContainer');
+            const reportsCb = document.getElementById('perm_reports');
+            if (rc && reportsCb) rc.style.display = reportsCb.checked ? 'block' : 'none';
+        }
+
         function toggleAllReportTabs() {
             const cbs = document.querySelectorAll('.acc-report-tab');
             const anyUnchecked = Array.from(cbs).some(cb => !cb.checked);
@@ -7071,7 +7092,7 @@ function sharePDF() {
                 { id: 'factory', label: lang==='ar'?'أرصدة المصنع':'Factory' },
                 { id: 'sales_chart', label: lang==='ar'?'تطور المبيعات':'Sales Evolution' }
             ];
-            const accPermissions = acc ? (acc.permissions || []) : ['reports'];
+            const accPermissions = acc ? (acc.permissions || []) : screens.map(s => s.id);
             const accReportTabs = acc ? (acc.reportTabs || allReportTabs.map(t => t.id)) : allReportTabs.map(t => t.id);
 
             const html = `
@@ -7104,7 +7125,10 @@ function sharePDF() {
                     </select>
                 </div>
                 <div class="mb-3">
-                    <label class="fw-bold">${lang==='ar'?'الصلاحيات (الشاشات المسموحة)':'Permissions (Allowed Screens)'}</label>
+                    <div class="d-flex justify-content-between align-items-center mb-1">
+                        <label class="fw-bold mb-0">${lang==='ar'?'الصلاحيات (الشاشات المسموحة)':'Permissions (Allowed Screens)'}</label>
+                        <button type="button" class="btn btn-sm btn-outline-info rounded-pill px-2 py-0" style="font-size:0.75rem;" onclick="toggleAllPermissions()">${lang==='ar'?'تحديد / إلغاء الكل':'Toggle All'}</button>
+                    </div>
                     <div style="max-height: 320px; overflow-y: auto; background: rgba(0,0,0,0.2); padding: 10px; border-radius: 8px;">
                         ${screens.map(s => `
                         <div class="form-check mb-1">
@@ -7219,7 +7243,8 @@ function sharePDF() {
                 try {
                     const newUid = await createAuthUserForAccount(username, newPw);
                     try {
-                        await database.ref('allowedUsers/' + newUid).set({ username: username, role: role, createdAt: new Date().toISOString(), createdBy: (currentUser && currentUser.username) || '' });
+                        const permMap = {}; (permissions || []).forEach(function (p) { permMap[p] = true; });
+                        await database.ref('allowedUsers/' + newUid).set({ username: username, role: role, permissions: permMap, createdAt: new Date().toISOString(), createdBy: (currentUser && currentUser.username) || '' });
                     } catch (permErr) {
                         console.error('allowedUsers write failed:', permErr);
                         accBtnReset();
@@ -7256,6 +7281,8 @@ function sharePDF() {
                     acc.reportDateTo = reportDateTo;
                 }
                 logActivity('تعديل', 'إدارة الحسابات', 'تعديل حساب: ' + acc.username);
+                // مزامنة الصلاحيات مع allowedUsers (القواعد بتقرأ منها)
+                syncAllowedUserForAccount(acc).catch(function (e) { console.warn('allowedUsers sync failed', e); });
             }
             saveData();
             bootstrap.Modal.getInstance(document.getElementById('accountModal')).hide();
@@ -7268,10 +7295,37 @@ function sharePDF() {
             }
         }
 
+        // مزامنة صلاحيات الحساب مع عقدة allowedUsers (القواعد بتقرأ role و permissions من هناك)
+        async function findAllowedUidByUsername(username) {
+            if (!database) return null;
+            const snap = await database.ref('allowedUsers').once('value');
+            const v = snap.val() || {};
+            const uname = String(username || '').toLowerCase();
+            for (const uid in v) {
+                const e = v[uid];
+                if (e && typeof e === 'object' && String(e.username || '').toLowerCase() === uname) return uid;
+            }
+            return null;
+        }
+
+        async function syncAllowedUserForAccount(acc) {
+            if (!acc || !database) return;
+            if (!currentUser || currentUser.role !== 'admin') return;
+            const uid = acc.uid || await findAllowedUidByUsername(acc.username);
+            if (!uid) return;
+            const permMap = {};
+            (acc.permissions || []).forEach(function (p) { permMap[p] = true; });
+            await database.ref('allowedUsers/' + uid).update({ username: acc.username, role: acc.role, permissions: permMap });
+        }
+
         function deleteAccountRequest(idx) {
             const _accForUid = appData.accounts[idx];
-            if (_accForUid && _accForUid.uid && database) {
-                database.ref('allowedUsers/' + _accForUid.uid).remove().catch(function (e) { console.warn('allowedUsers cleanup failed', e); });
+            if (_accForUid && database) {
+                const _dropAllowed = function (uid) {
+                    if (uid) database.ref('allowedUsers/' + uid).remove().catch(function (e) { console.warn('allowedUsers cleanup failed', e); });
+                };
+                if (_accForUid.uid) _dropAllowed(_accForUid.uid);
+                else findAllowedUidByUsername(_accForUid.username).then(_dropAllowed).catch(function (e) { console.warn('allowedUsers lookup failed', e); });
             }
             const lang = currentLang;
             const acc = appData.accounts[idx];
